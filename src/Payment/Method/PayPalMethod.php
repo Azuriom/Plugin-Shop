@@ -50,69 +50,124 @@ class PayPalMethod extends PaymentMethod
         return redirect()->away('https://www.paypal.com/cgi-bin/webscr?'.Arr::query($attributes));
     }
 
-    public function notification(Request $request, ?string $rawPaymentId)
+    public function notification(Request $request, ?string $paymentId)
     {
         $data = ['cmd' => '_notify-validate'] + $request->all();
 
         $response = Http::asForm()->post('https://ipnpb.paypal.com/cgi-bin/webscr', $data);
 
-        if ($response->body() !== 'VERIFIED') {
+        if (! $response->ok() || $response->body() !== 'VERIFIED') {
             return response()->json('Invalid response from PayPal', 401);
         }
 
-        $paymentId = $request->input('txn_id');
+        $transactionId = $request->input('txn_id');
+        $receiverEmail = $request->input('receiver_email');
+        $email = $this->gateway->data['email'] ?? '';
+
+        if ($receiverEmail === null || Str::lower($receiverEmail) !== Str::lower($email)) {
+            logger()->warning('[Shop] PayPal receiver mismatch.', [
+                'txn_id' => $transactionId,
+                'expected' => is_string($email) ? $email : null,
+                'received' => $receiverEmail,
+            ]);
+
+            return response()->noContent();
+        }
+
+        if (blank($transactionId)) {
+            return response()->noContent();
+        }
+
+        $status = $request->input('payment_status');
+
+        return match ($status) {
+            'Refunded', 'Reversed' => $this->handleRefund($request, $status),
+            'Pending', 'Completed' => $this->handlePayment($request, $status, $transactionId),
+            'Expired', 'Denied', 'Failed', 'Voided' => $this->handleUnsuccessfulPayment($request, $status, $transactionId),
+            default => response()->noContent(),
+        };
+    }
+
+    private function handleRefund(Request $request, string $status)
+    {
+        $parentId = $request->input('parent_txn_id');
+        $paymentId = $request->input('custom');
+
+        // PayPal can omit the shop payment ID on reversals
+        if ($parentId === null || ($status === 'Refunded' && blank($paymentId))) {
+            return response()->noContent();
+        }
+
+        $payment = Payment::completed()->where('gateway_type', $this->id)
+            ->firstWhere('transaction_id', $parentId);
+
+        if ($payment?->transaction_id !== $parentId || (filled($paymentId) && $paymentId !== (string) $payment->id)) {
+            return response()->noContent();
+        }
+
+        return $status === 'Reversed' ? $this->processChargeback($payment) : $this->processRefund($payment);
+    }
+
+    private function findPendingPayment(Request $request): ?Payment
+    {
+        $paymentId = $request->input('custom');
+
+        return Payment::pending()->where('gateway_type', $this->id)->find($paymentId);
+    }
+
+    private function handlePayment(Request $request, string $status, string $transactionId)
+    {
+        $payment = $this->findPendingPayment($request);
+
+        if ($payment === null
+            || ($payment->transaction_id !== null && $payment->transaction_id !== $transactionId)) {
+            return response()->noContent();
+        }
+
         $amount = $request->input('mc_gross');
         $currency = $request->input('mc_currency');
-        $status = $request->input('payment_status');
-        $caseType = $request->input('case_type');
-        $receiverEmail = Str::lower($request->input('receiver_email'));
-
-        if ($status === 'Canceled_Reversal' || $caseType !== null) {
-            return response()->noContent();
-        }
-
-        if ($status === 'Reversed') {
-            $parentTransactionId = $request->input('parent_txn_id');
-
-            $payment = Payment::firstWhere('transaction_id', $parentTransactionId);
-
-            return $this->processChargeback($payment);
-        }
-
-        $payment = Payment::findOrFail($request->input('custom'));
-
-        if ($status === 'Pending') {
-            $payment->update(['status' => 'pending', 'transaction_id' => $paymentId]);
-            logger()->info('[Shop] Pending payment for #'.$paymentId);
-
-            return response()->noContent();
-        }
-
-        if ($status === 'Refunded') {
-            return $this->processRefund($payment);
-        }
-
-        if ($status !== 'Completed') {
-            logger()->warning("[Shop] Invalid payment status for #{$paymentId}: {$status}");
-
-            return $this->invalidPayment($payment, $paymentId, 'Invalid status');
-        }
 
         if ($currency !== $payment->currency || $amount < $payment->price) {
-            logger()->warning("[Shop] Invalid payment amount or currency for #{$paymentId}: {$amount} {$currency}.");
+            logger()->warning('[Shop] Invalid PayPal amount or currency.', [
+                'txn_id' => $transactionId,
+                'amount' => $amount,
+                'currency' => $currency,
+            ]);
 
-            return $this->invalidPayment($payment, $paymentId, 'Invalid amount/currency');
+            return response()->noContent();
         }
 
-        $email = Str::lower($this->gateway->data['email']);
-
-        if ($receiverEmail !== $email) {
-            logger()->warning("[Shop] Invalid email for #{$paymentId}: expected {$email} but got {$receiverEmail}.");
-
-            return $this->invalidPayment($payment, $paymentId, 'Invalid email');
+        if (Payment::where('gateway_type', $this->id)->where('transaction_id', $transactionId)
+            ->whereKeyNot($payment->id)->exists()) {
+            return response()->noContent();
         }
 
-        return $this->processPayment($payment, $paymentId);
+        if ($status === 'Pending') {
+            $payment->update(['transaction_id' => $transactionId]);
+            logger()->info('[Shop] Pending PayPal payment.', ['txn_id' => $transactionId]);
+
+            return response()->noContent();
+        }
+
+        return $this->processPayment($payment, $transactionId);
+    }
+
+    private function handleUnsuccessfulPayment(Request $request, string $status, string $transactionId)
+    {
+        $payment = $this->findPendingPayment($request);
+
+        if ($payment?->transaction_id !== $transactionId) {
+            return response()->noContent();
+        }
+
+        if ($status === 'Expired') {
+            Payment::pending()->whereKey($payment->id)->where('gateway_type', $this->id)
+                ->where('transaction_id', $transactionId)->update(['status' => 'expired']);
+
+            return response()->noContent();
+        }
+
+        return $this->invalidPayment($payment, $transactionId, $status);
     }
 
     public function view(): string
